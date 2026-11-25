@@ -619,8 +619,24 @@ ofc_path_out_str(OFC_LPCTSTR str, OFC_LPTSTR *filename, OFC_SIZET *rem) {
     return (len);
 }
 
-OFC_CORE_LIB OFC_SIZET
-ofc_path_printW(OFC_PATH *_path, OFC_LPTSTR *filename, OFC_SIZET *rem) {
+/*
+ * Shared implementation behind ofc_path_printW and
+ * ofc_path_print_escapedW.
+ *
+ * as_url == OFC_FALSE  → produce a PATH: literal bytes as they'll
+ *                        appear on the SMB wire or an OS filesystem
+ *                        call. A '%' in a filename stays a '%'.
+ *
+ * as_url == OFC_TRUE   → produce a URL: dir components URL-escaped so
+ *                        the result can be handed back to
+ *                        ofc_path_createW and round-trip cleanly. A
+ *                        '%' in a filename comes out as "%25". Use
+ *                        this when the output is going to be
+ *                        re-parsed by another layer.
+ */
+static OFC_SIZET
+ofc_path_print_implW(OFC_PATH *_path, OFC_LPTSTR *filename, OFC_SIZET *rem,
+                     OFC_BOOL as_url) {
     _OFC_PATH *path = (_OFC_PATH *) _path;
     OFC_TCHAR delimeter;
     OFC_SIZET len;
@@ -715,7 +731,16 @@ ofc_path_printW(OFC_PATH *_path, OFC_LPTSTR *filename, OFC_SIZET *rem) {
     for (i = 0; i < path->num_dirs; i++) {
         if (path->dir[i] != OFC_NULL &&
             ofc_tstrcmp(path->dir[i], TSTR("")) != 0) {
-            if (i == 0 && path->remote)
+            /*
+             * Share name at dir[0] is always escaped — historically
+             * encoded for compatibility with path serialisers that
+             * expect credentials-URL style for the server portion.
+             * Every other dir component is escaped only when as_url is
+             * set: URL form needs to survive a downstream re-parse
+             * (see ofc_path_print_escapedW); path form must stay raw
+             * so on-wire / on-disk filenames contain literal bytes.
+             */
+            if ((i == 0 && path->remote) || as_url)
               len += ofc_path_out_escaped(path->dir[i], filename, rem);
             else
               len += ofc_path_out_str(path->dir[i], filename, rem);
@@ -743,6 +768,32 @@ ofc_path_printW(OFC_PATH *_path, OFC_LPTSTR *filename, OFC_SIZET *rem) {
 
     ofc_path_out_char(TCHAR_EOS, filename, rem);
     return (len);
+}
+
+/*
+ * Serialise the path as a PATH: dir components emitted as raw bytes,
+ * exactly as they'll appear on the SMB wire or an OS filesystem call.
+ * Use this for every caller whose output is the final destination
+ * filename (e.g. smb_client_path_print_share).
+ */
+OFC_CORE_LIB OFC_SIZET
+ofc_path_printW(OFC_PATH *_path, OFC_LPTSTR *filename, OFC_SIZET *rem) {
+    return ofc_path_print_implW(_path, filename, rem, OFC_FALSE);
+}
+
+/*
+ * Serialise the path as a URL: dir components URL-escaped so the
+ * result can be handed back to ofc_path_createW for a round-trip
+ * parse. Use this (and only this) when another layer will re-parse
+ * the output — currently ofc_map_path, whose result the SMB layer
+ * re-parses to rebuild share + relative path. Without escaping, a
+ * filename containing '%' or any other special() character would
+ * change meaning across the round-trip.
+ */
+OFC_CORE_LIB OFC_SIZET
+ofc_path_print_escapedW(OFC_PATH *_path, OFC_LPTSTR *filename,
+                        OFC_SIZET *rem) {
+    return ofc_path_print_implW(_path, filename, rem, OFC_TRUE);
 }
 
 OFC_CORE_LIB OFC_SIZET
@@ -899,13 +950,21 @@ OFC_CORE_LIB OFC_PATH *ofc_map_path(OFC_LPCTSTR lpFileName,
     ofc_path_update_type(path);
 
     if (lppMappedName != OFC_NULL) {
+        /*
+         * The mapped filename is handed back to the SMB/filesystem
+         * layer, which calls ofc_path_createW on it again. Use the
+         * escaped variant so URL-sensitive characters in a filename
+         * survive that round-trip — e.g. a literal '%' in a filename
+         * must come out as "%25" here so the re-parse decodes it back
+         * to '%', not treats it as the start of a new escape.
+         */
         len = 0;
-        len = ofc_path_printW(path, OFC_NULL, &len) + 1;
+        len = ofc_path_print_escapedW(path, OFC_NULL, &len) + 1;
 
         *lppMappedName = ofc_malloc(len * sizeof(OFC_TCHAR));
 
         cursor = *lppMappedName;
-        ofc_path_printW(path, &cursor, &len);
+        ofc_path_print_escapedW(path, &cursor, &len);
     }
 
     return (path);
