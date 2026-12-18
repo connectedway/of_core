@@ -440,25 +440,66 @@ ofc_message_put_u64(OFC_MESSAGE *msg, OFC_INT offset, OFC_UINT64 *value)
     return (ret);
 }
 
+OFC_CORE_LIB OFC_SIZET
+ofc_tstr_utf16_byte_len(OFC_LPCTSTR str)
+{
+  OFC_SIZET bytes = 0;
+  if (str != OFC_NULL)
+    {
+      OFC_CTCHAR *p = str;
+      while (*p != TCHAR_EOS)
+        {
+          OFC_UINT32 cp = (OFC_UINT32) *p;
+          /* On 32-bit TCHAR, non-BMP code points expand to a surrogate pair.
+           * On 16-bit TCHAR, each slot is already a UTF-16 code unit.
+           * sizeof is constant so the compiler folds this away. */
+          if (sizeof (OFC_TCHAR) == 4 && cp >= 0x10000 && cp <= 0x10FFFF)
+            bytes += 4;
+          else
+            bytes += 2;
+          p++;
+        }
+    }
+  return bytes;
+}
+
 OFC_CORE_LIB OFC_BOOL
 ofc_message_put_tstr(OFC_MESSAGE *msg, OFC_INT offset, OFC_LPCTSTR str)
 {
   OFC_BOOL ret;
-  OFC_SIZET len;
   OFC_CTCHAR *p;
   OFC_INT i;
 
   ret = OFC_TRUE;
   if (str != OFC_NULL)
     {
-      len = (ofc_tstrlen(str) + 1) * sizeof(OFC_WORD);
-
-      p = str;
-      for (i = 0, p = str; i < len && ret == OFC_TRUE;
-           i += sizeof(OFC_WORD), p++)
+      i = 0;
+      for (p = str; *p != TCHAR_EOS && ret == OFC_TRUE; p++)
         {
-          ret = ofc_message_put_u16(msg, offset + i, *p) ;
+          OFC_UINT32 cp = (OFC_UINT32) *p;
+          if (sizeof (OFC_TCHAR) == 4 && cp >= 0x10000 && cp <= 0x10FFFF)
+            {
+              /* Non-BMP: emit surrogate pair */
+              OFC_UINT32 c  = cp - 0x10000;
+              OFC_UINT16 hi = (OFC_UINT16) (0xD800 | (c >> 10));
+              OFC_UINT16 lo = (OFC_UINT16) (0xDC00 | (c & 0x3FF));
+              ret = ofc_message_put_u16(msg, offset + i, hi);
+              i += sizeof (OFC_WORD);
+              if (ret == OFC_TRUE)
+                {
+                  ret = ofc_message_put_u16(msg, offset + i, lo);
+                  i += sizeof (OFC_WORD);
+                }
+            }
+          else
+            {
+              ret = ofc_message_put_u16(msg, offset + i, (OFC_UINT16) cp);
+              i += sizeof (OFC_WORD);
+            }
         }
+      /* NUL terminator */
+      if (ret == OFC_TRUE)
+        ret = ofc_message_put_u16(msg, offset + i, 0);
     }
     return (ret);
 }
@@ -488,24 +529,52 @@ ofc_message_get_tstring_len(OFC_MESSAGE *msg, OFC_INT offset,
   return (i);
 }
 
+/* Read one Unicode code point from a UTF-16LE message starting at `offset`,
+ * advancing `*consumed` by the number of u16 code units read (1 for BMP,
+ * 2 for a surrogate pair). An unpaired surrogate is passed through as a
+ * lone code unit. */
+static OFC_UINT32 message_get_cp(OFC_MESSAGE *msg, OFC_INT offset,
+                                 OFC_SIZET *consumed, OFC_SIZET max_units)
+{
+    OFC_UINT32 u = ofc_message_get_u16(msg, offset);
+    *consumed = 1;
+    if (sizeof (OFC_TCHAR) == 4 && u >= 0xD800 && u <= 0xDBFF && max_units >= 2) {
+        OFC_UINT32 lo = ofc_message_get_u16(msg, offset + sizeof(OFC_WORD));
+        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+            *consumed = 2;
+            return 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+        }
+    }
+    return u;
+}
+
 OFC_CORE_LIB OFC_BOOL
 ofc_message_get_tstr(OFC_MESSAGE *msg, OFC_INT offset, OFC_LPTSTR *str) {
     OFC_BOOL ret;
     OFC_TCHAR *p;
-    OFC_INT i;
+    OFC_SIZET consumed_units;
     OFC_SIZET string_len;
     OFC_SIZET max_len;
 
     ret = OFC_TRUE;
 
-
     max_len = ofc_message_get_length(msg);
     string_len = ofc_message_get_tstring_len(msg, offset, max_len - offset);
 
+    /* string_len is u16-code-unit count including EOS, which is an upper
+     * bound on the TCHAR code-point count after surrogate-pair collapse. */
     *str = ofc_malloc(string_len * sizeof(OFC_TCHAR));
 
-    for (i = 0, p = *str; i < string_len; i++, p++) {
-        *p = ofc_message_get_u16(msg, offset + (i * sizeof(OFC_WORD)));
+    p = *str;
+    consumed_units = 0;
+    while (consumed_units < string_len) {
+        OFC_SIZET advance;
+        OFC_UINT32 cp = message_get_cp(msg,
+                                       offset + (consumed_units * sizeof(OFC_WORD)),
+                                       &advance,
+                                       string_len - consumed_units);
+        *p++ = (OFC_TCHAR) cp;
+        consumed_units += advance;
     }
     return (ret);
 }
@@ -516,14 +585,30 @@ ofc_message_put_tstrn(OFC_MESSAGE *msg, OFC_INT offset, OFC_LPCTSTR str,
     OFC_BOOL ret;
     OFC_CTCHAR *p;
     OFC_INT i;
+    OFC_SIZET consumed;
 
-    len = OFC_MIN (len, ofc_tstrnlen(str, len)) * sizeof(OFC_WORD);
+    len = OFC_MIN (len, ofc_tstrnlen(str, len));
 
     ret = OFC_TRUE;
-    p = str;
-    for (i = 0, p = str; i < len && ret == OFC_TRUE;
-         i += sizeof(OFC_WORD), p++) {
-        ret = ofc_message_put_u16(msg, offset + i, *p);
+    i = 0;
+    consumed = 0;
+    for (p = str; consumed < len && ret == OFC_TRUE; p++, consumed++) {
+        OFC_UINT32 cp = (OFC_UINT32) *p;
+        if (sizeof (OFC_TCHAR) == 4 && cp >= 0x10000 && cp <= 0x10FFFF) {
+            /* Non-BMP: emit surrogate pair */
+            OFC_UINT32 c  = cp - 0x10000;
+            OFC_UINT16 hi = (OFC_UINT16) (0xD800 | (c >> 10));
+            OFC_UINT16 lo = (OFC_UINT16) (0xDC00 | (c & 0x3FF));
+            ret = ofc_message_put_u16(msg, offset + i, hi);
+            i += sizeof (OFC_WORD);
+            if (ret == OFC_TRUE) {
+                ret = ofc_message_put_u16(msg, offset + i, lo);
+                i += sizeof (OFC_WORD);
+            }
+        } else {
+            ret = ofc_message_put_u16(msg, offset + i, (OFC_UINT16) cp);
+            i += sizeof (OFC_WORD);
+        }
     }
     return (ret);
 }
@@ -533,7 +618,7 @@ ofc_message_get_tstrn(OFC_MESSAGE *msg, OFC_INT offset, OFC_LPTSTR *str,
                       OFC_SIZET max_len) {
     OFC_BOOL ret;
     OFC_TCHAR *p;
-    OFC_INT i;
+    OFC_SIZET consumed_units;
     OFC_SIZET string_len;
 
     ret = OFC_TRUE;
@@ -541,8 +626,16 @@ ofc_message_get_tstrn(OFC_MESSAGE *msg, OFC_INT offset, OFC_LPTSTR *str,
     string_len = ofc_message_get_tstring_len(msg, offset, max_len);
     *str = ofc_malloc((string_len + 1) * sizeof(OFC_TCHAR));
 
-    for (i = 0, p = *str; i < string_len; i++, p++) {
-        *p = ofc_message_get_u16(msg, offset + (i * sizeof(OFC_WORD)));
+    p = *str;
+    consumed_units = 0;
+    while (consumed_units < string_len) {
+        OFC_SIZET advance;
+        OFC_UINT32 cp = message_get_cp(msg,
+                                       offset + (consumed_units * sizeof(OFC_WORD)),
+                                       &advance,
+                                       string_len - consumed_units);
+        *p++ = (OFC_TCHAR) cp;
+        consumed_units += advance;
     }
     *p = TCHAR_EOS;
 
@@ -554,15 +647,23 @@ ofc_message_get_tstrnx(OFC_MESSAGE *msg, OFC_INT offset,
                        OFC_LPTSTR str, OFC_SIZET max_len) {
     OFC_BOOL ret;
     OFC_TCHAR *p;
-    OFC_INT i;
+    OFC_SIZET consumed_units;
     OFC_SIZET string_len;
 
     ret = OFC_TRUE;
 
     string_len = ofc_message_get_tstring_len(msg, offset, max_len);
 
-    for (i = 0, p = str; i < string_len; i++, p++) {
-        *p = ofc_message_get_u16(msg, offset + (i * sizeof(OFC_WORD)));
+    p = str;
+    consumed_units = 0;
+    while (consumed_units < string_len) {
+        OFC_SIZET advance;
+        OFC_UINT32 cp = message_get_cp(msg,
+                                       offset + (consumed_units * sizeof(OFC_WORD)),
+                                       &advance,
+                                       string_len - consumed_units);
+        *p++ = (OFC_TCHAR) cp;
+        consumed_units += advance;
     }
 
     return (ret);
@@ -992,7 +1093,8 @@ ofc_message_fifo_push_tstr(OFC_MESSAGE *msg, OFC_LPCTSTR str) {
 
     ret = OFC_FALSE;
 
-    len = (ofc_tstrlen(str) + 1) * sizeof(OFC_WORD);
+    /* Actual UTF-16LE byte count plus trailing NUL u16 (surrogate-aware). */
+    len = ofc_tstr_utf16_byte_len(str) + sizeof(OFC_WORD);
     if (len <= msg->FIFO1rem) {
         ret = ofc_message_put_tstr(msg, msg->FIFO1, str);
         if (ret == OFC_TRUE) {
@@ -1008,11 +1110,20 @@ ofc_message_fifo_push_tstrn(OFC_MESSAGE *msg, OFC_LPCTSTR str,
                             OFC_SIZET len) {
     OFC_BOOL ret;
     OFC_SIZET tlen;
+    OFC_SIZET i;
 
     ret = OFC_FALSE;
 
     len = OFC_MIN (len, ofc_tstrnlen(str, len));
-    tlen = len * sizeof(OFC_WORD);
+
+    /* Compute actual UTF-16LE byte count for the first 'len' TCHAR slots,
+     * accounting for surrogate pairs on 32-bit TCHAR platforms. */
+    tlen = 0;
+    for (i = 0; i < len; i++) {
+        OFC_UINT32 cp = (OFC_UINT32) str[i];
+        tlen += (sizeof (OFC_TCHAR) == 4 && cp >= 0x10000 && cp <= 0x10FFFF)
+                ? 4 : 2;
+    }
 
     if (tlen <= msg->FIFO1rem) {
         ret = ofc_message_put_tstrn(msg, msg->FIFO1, str, len);

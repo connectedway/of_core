@@ -500,6 +500,18 @@ ofc_message_put_u64(OFC_MESSAGE *msg, OFC_INT offset, OFC_UINT64 *value);
 OFC_CORE_LIB OFC_BOOL
 ofc_message_put_tstr(OFC_MESSAGE *msg, OFC_INT offset, OFC_LPCTSTR str);
 /**
+ * Compute the UTF-16LE byte length of a TCHAR string as it would be written
+ * on the wire by ofc_message_put_tstr, NOT including the trailing NUL.
+ *
+ * On 32-bit TCHAR builds (Linux/Android/macOS), each non-BMP code point
+ * (U+10000..U+10FFFF) expands into a surrogate pair (4 bytes), while BMP
+ * code points remain 1 code unit (2 bytes). Callers sizing a buffer for a
+ * subsequent ofc_message_put_tstr must use this function rather than
+ * ofc_tstrlen * sizeof(OFC_WORD), which under-sizes for non-BMP input.
+ */
+OFC_CORE_LIB OFC_SIZET
+ofc_tstr_utf16_byte_len(OFC_LPCTSTR str);
+/**
  * Put a wide or normal character string in the message, but limit to
  * a maximum count
  *
